@@ -1,0 +1,74 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: chronocanvas-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: chronocanvas-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: chronocanvas
+      POSTGRES_PASSWORD: chronocanvas_dev_password
+      POSTGRES_DB: chronocanvas
+    ports:
+      - "5432:5432"
+    volumes:
+      - chronocanvas_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chronocanvas -d chronocanvas"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: chronocanvas-server
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    environment:
+      PORT: "4000"
+      HOST: "0.0.0.0"
+      REDIS_URL: "redis://redis:6379"
+      DATABASE_URL: "postgresql://chronocanvas:chronocanvas_dev_password@postgres:5432/chronocanvas"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    volumes:
+      - chronocanvas_server_data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_WS_URL: "ws://localhost:4000"
+        NEXT_PUBLIC_API_URL: "http://localhost:4000"
+    container_name: chronocanvas-web
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: "production"
+      NEXT_PUBLIC_WS_URL: "ws://localhost:4000"
+      NEXT_PUBLIC_API_URL: "http://localhost:4000"
+    depends_on:
+      - server
+
+volumes:
+  chronocanvas_pgdata:
+  chronocanvas_server_data:

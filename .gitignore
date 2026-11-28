@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.next/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env*
+!.env.example
+
+# Hackathon prep & pitch materials (keep local only)
+docs/PITCH.md
+*PITCH*
+*pitch*
+prep/
+*.pptx
+*.key

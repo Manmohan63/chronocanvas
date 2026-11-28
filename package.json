@@ -1,0 +1,27 @@
+{
+  "name": "chronocanvas",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ChronoCanvas — Distributed CRDT Collaborative System Architecture Workspace",
+  "scripts": {
+    "bench": "tsx benchmarks/sync_bench.ts",
+    "dev:server": "npm --prefix server run dev",
+    "dev:web": "npm --prefix web run dev",
+    "build:server": "npm --prefix server run build",
+    "build:web": "npm --prefix web run build",
+    "test": "npm --prefix server test"
+  },
+  "dependencies": {
+    "lib0": "^0.2.99",
+    "ws": "^8.18.0",
+    "y-protocols": "^1.0.6",
+    "yjs": "^13.6.24"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
