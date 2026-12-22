@@ -18,7 +18,8 @@ function ChronoCanvasWorkspaceShell() {
     params.set('room', roomId);
     params.set('peer', peerSlot === '2' ? '3' : '2');
     params.set('embed', '1');
-    return `/?${params.toString()}`;
+    const basePath = (process.env.NEXT_PUBLIC_BASE_PATH ?? '').replace(/\/+$/, '');
+    return `${basePath}/?${params.toString()}`;
   }, [roomId, peerSlot]);
 
   if (isEmbeddedSplitChild) {

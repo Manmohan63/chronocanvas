@@ -21,22 +21,25 @@ import {
   getApiBaseUrl,
   reconstructStepWithDiff,
   type RoomHistoryResponse,
+  type SyncTransportMode,
   type TimeTravelPreviewState,
 } from '@/lib/crdt';
 
 export interface TimeTravelBarProps {
   roomId: string;
-  /** Incremented whenever the live room doc mutates so history refreshes automatically. */
+  transportMode: SyncTransportMode;
   liveDocVersion: number;
   isPreviewActive: boolean;
   previewState: TimeTravelPreviewState | null;
+  getLocalHistory: () => RoomHistoryResponse;
+  getLocalCompactedSnapshots: () => ReadonlyMap<number, Uint8Array>;
   onEnterPreview: (preview: TimeTravelPreviewState) => void;
   onExitPreview: () => void;
   onRestoreRevision: (preview: TimeTravelPreviewState) => void;
 }
 
 function shortRevisionHash(seqId: number, base64Payload?: string): string {
-  if (!base64Payload) return `0000000`;
+  if (!base64Payload) return '0000000';
   let acc = (seqId * 2654435761) >>> 0;
   for (let i = 0; i < Math.min(24, base64Payload.length); i += 1) {
     acc = ((acc << 5) - acc + base64Payload.charCodeAt(i)) >>> 0;
@@ -57,26 +60,26 @@ function formatShortTime(isoTimestamp?: string | null): string {
 
 /**
  * Bottom Git-like CRDT Time-Travel timeline scrubber (`TimeTravelBar.tsx`):
- *   - Fetches `/api/rooms/:roomId/history` from the ChronoCanvas synchronization server.
- *   - Dragging the slider or clicking Play / Step-Back / Step-Forward reconstructs the exact
- *     `Y.Doc` state at `seqId` in read-only Time-Travel Preview Mode and computes exact
- *     per-step node/edge diffs (`+added`, `↻moved/edited`, `−deleted`).
- *   - Clicking "Restore This Revision" applies an atomic forward CRDT patch.
+ *   - Uses `/api/rooms/:roomId/history` + `/snapshot/:seqId` when connected to `/server`.
+ *   - Seamlessly uses the browser-side 50-op compacted snapshot ledger in Serverless Local-Mesh
+ *     mode (GitHub Pages) so scrubbing, step diffs, and forward CRDT restore work 100% offline.
  */
 export default function TimeTravelBar({
   roomId,
+  transportMode,
   liveDocVersion,
   isPreviewActive,
   previewState,
+  getLocalHistory,
+  getLocalCompactedSnapshots,
   onEnterPreview,
   onExitPreview,
   onRestoreRevision,
 }: TimeTravelBarProps) {
   const [history, setHistory] = useState<RoomHistoryResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [fetchError, setFetchError] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [serverCheckpointVerified, setServerCheckpointVerified] = useState<{
+  const [checkpointMeta, setCheckpointMeta] = useState<{
     seqId: number;
     baseSnapshotSeqId: number;
     deltasReplayed: number;
@@ -85,6 +88,12 @@ export default function TimeTravelBar({
   const playTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const fetchHistory = useCallback(async () => {
+    if (transportMode === 'local-mesh') {
+      const local = getLocalHistory();
+      setHistory(local);
+      return local;
+    }
+
     try {
       setLoading(true);
       const res = await fetch(
@@ -96,24 +105,23 @@ export default function TimeTravelBar({
       }
       const data = (await res.json()) as RoomHistoryResponse;
       setHistory(data);
-      setFetchError(null);
       return data;
     } catch {
-      setFetchError('Server history offline');
-      return null;
+      const local = getLocalHistory();
+      setHistory(local);
+      return local;
     } finally {
       setLoading(false);
     }
-  }, [roomId]);
+  }, [getLocalHistory, roomId, transportMode]);
 
-  // Debounced auto-refresh when live CRDT updates occur outside preview mode
   useEffect(() => {
     if (isPreviewActive) return;
     const timer = setTimeout(() => {
       void fetchHistory();
-    }, 280);
+    }, transportMode === 'local-mesh' ? 60 : 240);
     return () => clearTimeout(timer);
-  }, [fetchHistory, isPreviewActive, liveDocVersion]);
+  }, [fetchHistory, isPreviewActive, liveDocVersion, transportMode]);
 
   const latestSeqId = history?.latestSeqId ?? 0;
   const currentSeqId = isPreviewActive
@@ -129,36 +137,42 @@ export default function TimeTravelBar({
       const reconstructed = reconstructStepWithDiff(
         activeHistory.frames,
         clamped,
-        activeHistory.snapshotInterval || 50
+        activeHistory.snapshotInterval || 50,
+        transportMode === 'local-mesh' ? getLocalCompactedSnapshots() : undefined
       );
       onEnterPreview(reconstructed);
+      setCheckpointMeta({
+        seqId: reconstructed.seqId,
+        baseSnapshotSeqId: reconstructed.baseSnapshotSeqId,
+        deltasReplayed: reconstructed.deltasReplayed,
+      });
 
-      // Also query `/api/rooms/:roomId/snapshot/:seqId` asynchronously to confirm server checkpoint stats
-      void fetch(
-        `${getApiBaseUrl()}/api/rooms/${encodeURIComponent(roomId)}/snapshot/${clamped}`,
-        { cache: 'no-store' }
-      )
-        .then(async (res) => {
-          if (!res.ok) return;
-          const snap = (await res.json()) as {
-            seqId: number;
-            baseSnapshotSeqId: number;
-            deltasReplayed: number;
-          };
-          setServerCheckpointVerified({
-            seqId: snap.seqId,
-            baseSnapshotSeqId: snap.baseSnapshotSeqId,
-            deltasReplayed: snap.deltasReplayed,
+      if (transportMode === 'websocket') {
+        void fetch(
+          `${getApiBaseUrl()}/api/rooms/${encodeURIComponent(roomId)}/snapshot/${clamped}`,
+          { cache: 'no-store' }
+        )
+          .then(async (res) => {
+            if (!res.ok) return;
+            const snap = (await res.json()) as {
+              seqId: number;
+              baseSnapshotSeqId: number;
+              deltasReplayed: number;
+            };
+            setCheckpointMeta({
+              seqId: snap.seqId,
+              baseSnapshotSeqId: snap.baseSnapshotSeqId,
+              deltasReplayed: snap.deltasReplayed,
+            });
+          })
+          .catch(() => {
+            // Local frame reconstruction already populated preview
           });
-        })
-        .catch(() => {
-          // Client-side delta reconstruction already succeeded
-        });
+      }
     },
-    [history, onEnterPreview, roomId]
+    [getLocalCompactedSnapshots, history, onEnterPreview, roomId, transportMode]
   );
 
-  // Automated timeline playback loop
   useEffect(() => {
     if (!isPlaying) {
       if (playTimerRef.current) {
@@ -197,7 +211,6 @@ export default function TimeTravelBar({
     const fresh = history ?? (await fetchHistory());
     if (!fresh || fresh.latestSeqId === 0) return;
 
-    // If sitting at the end of the timeline, restart playback from Genesis (seq 0)
     if (!isPreviewActive || currentSeqId >= fresh.latestSeqId) {
       scrubToSeq(0, fresh);
     }
@@ -345,7 +358,7 @@ export default function TimeTravelBar({
             type="button"
             onClick={() => void fetchHistory()}
             className="rounded-lg border border-slate-800 bg-slate-900/90 p-1.5 text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
-            title="Refresh room delta history from server"
+            title="Refresh room delta history"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
           </button>
@@ -375,7 +388,6 @@ export default function TimeTravelBar({
                 className="w-full h-1.5 cursor-pointer appearance-none rounded-full bg-slate-800 accent-cyan-400 disabled:cursor-not-allowed disabled:opacity-40"
               />
 
-              {/* Compacted Snapshot Checkpoint Diamonds (every 50 updates) */}
               {latestSeqId > 0 &&
                 checkpointMarkers.map((snapSeq) => {
                   const pct = (snapSeq / latestSeqId) * 100;
@@ -393,7 +405,6 @@ export default function TimeTravelBar({
             </div>
           </div>
 
-          {/* Git Commit Metadata Row */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
             <div className="flex items-center gap-2 min-w-0 truncate">
               <span className="inline-flex items-center gap-1 font-mono text-slate-300">
@@ -401,11 +412,9 @@ export default function TimeTravelBar({
                 {shortRevisionHash(currentSeqId, activeFrame?.binary_update_base64)}
               </span>
 
-              {fetchError ? (
-                <span className="text-amber-400/90">{fetchError}</span>
-              ) : latestSeqId === 0 ? (
+              {latestSeqId === 0 ? (
                 <span className="text-slate-500">
-                  No server commits recorded yet — add or drag components to build timeline
+                  No commits yet — add, drag, or generate components to record CRDT deltas
                 </span>
               ) : currentSeqId === 0 ? (
                 <span className="text-slate-400">Genesis empty architecture workspace</span>
@@ -425,7 +434,6 @@ export default function TimeTravelBar({
               )}
             </div>
 
-            {/* Step Diff Summary Pills + Server Checkpoint Stats */}
             {isPreviewActive && previewState && (
               <div className="flex items-center gap-1.5 shrink-0 font-mono">
                 {diffCounts.added > 0 && (
@@ -443,10 +451,9 @@ export default function TimeTravelBar({
                     −{diffCounts.deleted} deleted
                   </span>
                 )}
-                {serverCheckpointVerified && serverCheckpointVerified.seqId === currentSeqId && (
+                {checkpointMeta && checkpointMeta.seqId === currentSeqId && (
                   <span className="hidden xl:inline text-slate-500">
-                    snap@{serverCheckpointVerified.baseSnapshotSeqId} +
-                    {serverCheckpointVerified.deltasReplayed}Δ
+                    snap@{checkpointMeta.baseSnapshotSeqId} +{checkpointMeta.deltasReplayed}Δ
                   </span>
                 )}
               </div>

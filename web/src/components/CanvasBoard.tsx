@@ -40,6 +40,7 @@ import {
   type NetworkChaosTelemetry,
   type PeerIdentity,
   type RemotePeerState,
+  type SyncTransportMode,
   type TimeTravelPreviewState,
 } from '@/lib/crdt';
 import NetworkSim from '@/components/NetworkSim';
@@ -153,6 +154,7 @@ export default function CanvasBoard({
   const viewportRef = useRef<HTMLDivElement | null>(null);
 
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('RECONNECTING');
+  const [transportMode, setTransportMode] = useState<SyncTransportMode>('websocket');
   const [chaosTelemetry, setChaosTelemetry] =
     useState<NetworkChaosTelemetry>(INITIAL_CHAOS_TELEMETRY);
   const [localIdbReady, setLocalIdbReady] = useState(false);
@@ -222,6 +224,9 @@ export default function CanvasBoard({
       onStatusChange: (nextStatus) => {
         setConnectionStatus(nextStatus);
       },
+      onTransportModeChange: (nextMode) => {
+        setTransportMode(nextMode);
+      },
       onChaosTelemetryChange: (nextChaos) => {
         setChaosTelemetry(nextChaos);
       },
@@ -233,6 +238,7 @@ export default function CanvasBoard({
     storeRef.current = store;
     setLocalPeer(store.peer);
     setConnectionStatus(store.wsProvider.getStatus());
+    setTransportMode(store.wsProvider.getTransportMode());
     setChaosTelemetry(store.wsProvider.getChaosTelemetry());
 
     const syncSnapshot = (): void => {
@@ -722,7 +728,7 @@ export default function CanvasBoard({
       case 'SYNCED':
         return {
           label: 'SYNCED',
-          sublabel: 'CRDT Live',
+          sublabel: transportMode === 'local-mesh' ? 'Local Mesh' : 'CRDT Live',
           classes: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
           dotClasses: 'bg-emerald-400 shadow-[0_0_8px_#34d399]',
           Icon: Wifi,
@@ -738,13 +744,13 @@ export default function CanvasBoard({
       case 'RECONNECTING':
         return {
           label: 'RECONNECTING',
-          sublabel: 'ws://:4000',
+          sublabel: transportMode === 'local-mesh' ? 'Local Mesh' : 'ws://:4000',
           classes: 'bg-sky-500/15 text-sky-300 border-sky-500/35',
           dotClasses: 'bg-sky-400 animate-ping',
           Icon: RefreshCw,
         };
     }
-  }, [connectionStatus, localIdbReady]);
+  }, [connectionStatus, localIdbReady, transportMode]);
 
   const isCompactHeader = isEmbeddedSplitChild || splitScreenActive;
 
@@ -828,11 +834,18 @@ export default function CanvasBoard({
 
           <AiArchitect
             roomId={roomId}
+            transportMode={transportMode}
             disabled={isTimeTravelMode}
             compact={isCompactHeader}
             getCurrentSnapshot={() =>
               storeRef.current?.getSnapshot() ?? { nodes: liveNodes, edges: liveEdges }
             }
+            onApplyBrowserPlan={async (plan) => {
+              if (!storeRef.current) {
+                return { preSeqId: 0, postSeqId: 0, stepsApplied: 0 };
+              }
+              return storeRef.current.applyAiArchitectPlanLive(plan, { stepDelayMs: 90 });
+            }}
             onUndoSnapshot={(snap) => {
               storeRef.current?.applyForwardRevisionRestore(snap);
             }}
@@ -1615,9 +1628,23 @@ export default function CanvasBoard({
       {/* Bottom Git-Like CRDT Time-Travel Scrubber (`TimeTravelBar.tsx`) */}
       <TimeTravelBar
         roomId={roomId}
+        transportMode={transportMode}
         liveDocVersion={liveDocVersion}
         isPreviewActive={isTimeTravelMode}
         previewState={timeTravelPreview}
+        getLocalHistory={() =>
+          storeRef.current?.getLocalHistory() ?? {
+            roomId,
+            totalFrames: 0,
+            latestSeqId: 0,
+            latestSnapshotSeqId: 0,
+            snapshotInterval: 50,
+            frames: [],
+          }
+        }
+        getLocalCompactedSnapshots={() =>
+          storeRef.current?.getLocalCompactedSnapshots() ?? new Map<number, Uint8Array>()
+        }
         onEnterPreview={handleEnterPreview}
         onExitPreview={handleExitPreview}
         onRestoreRevision={handleRestoreRevision}

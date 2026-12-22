@@ -7,6 +7,7 @@ import {
   Command,
   CornerDownLeft,
   Globe2,
+  Key,
   KeyRound,
   Loader2,
   RotateCcw,
@@ -19,7 +20,12 @@ import {
   getApiBaseUrl,
   type CanvasEdge,
   type CanvasNode,
+  type SyncTransportMode,
 } from '@/lib/crdt';
+import {
+  generateBrowserArchitecturePlan,
+  type BrowserAiArchitectPlan,
+} from '@/lib/localAiArchitect';
 
 export interface AiArchitectPreset {
   title:
@@ -68,47 +74,50 @@ export const AI_ARCHITECT_PRESETS: readonly AiArchitectPreset[] = [
   },
 ] as const;
 
-interface AiArchitectApiResponse {
-  roomId: string;
+interface AiArchitectResultSummary {
   actor: string;
-  source: 'gemini' | 'deterministic-fallback';
+  source: 'gemini' | 'gemini-byok' | 'deterministic-fallback';
   summary: string;
   preSeqId: number;
   postSeqId: number;
-  stepsApplied: number;
-  operations: {
-    add_nodes: Array<{ id: string; kind: string; label: string }>;
-    add_edges: Array<{ id: string; source: string; target: string; label: string }>;
-    annotate: Array<{ target_node_id?: string; badge?: string; note: string }>;
-  };
+  addedNodes: number;
+  addedEdges: number;
 }
 
 export interface AiArchitectProps {
   roomId: string;
+  transportMode: SyncTransportMode;
   disabled?: boolean;
   compact?: boolean;
   getCurrentSnapshot: () => { nodes: CanvasNode[]; edges: CanvasEdge[] };
+  onApplyBrowserPlan: (
+    plan: BrowserAiArchitectPlan
+  ) => Promise<{ preSeqId: number; postSeqId: number; stepsApplied: number }>;
   onUndoSnapshot: (snapshot: { nodes: CanvasNode[]; edges: CanvasEdge[] }) => void;
 }
 
 /**
  * Floating `Cmd+K` / `Ctrl+K` AI System Architect Copilot command bar (`AiArchitect.tsx`).
- * Dispatches natural-language prompts + current canvas JSON topology to
- * `POST /api/rooms/:roomId/ai-architect`, streaming `AI-Architect` graph mutations
- * node-by-node directly through the room's server-side `Y.Doc`.
+ *   - Uses `POST /api/rooms/:roomId/ai-architect` when connected to the Node WebSocket server.
+ *   - Runs 100% live in Serverless Local-Mesh mode (GitHub Pages) with optional BYOK Gemini API
+ *     key held strictly in browser RAM or the deterministic distributed-systems blueprint engine.
  */
 export default function AiArchitect({
   roomId,
+  transportMode,
   disabled = false,
   compact = false,
   getCurrentSnapshot,
+  onApplyBrowserPlan,
   onUndoSnapshot,
 }: AiArchitectProps) {
   const [open, setOpen] = useState(false);
   const [prompt, setPrompt] = useState('');
+  const [showKeyInput, setShowKeyInput] = useState(false);
+  const [byokGeminiKey, setByokGeminiKey] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [lastResult, setLastResult] = useState<AiArchitectApiResponse | null>(null);
+  const [lastResult, setLastResult] = useState<AiArchitectResultSummary | null>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<{
     nodes: CanvasNode[];
     edges: CanvasEdge[];
@@ -116,7 +125,6 @@ export default function AiArchitect({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  // Global Cmd+K / Ctrl+K keyboard shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -150,39 +158,82 @@ export default function AiArchitect({
       setErrorMsg(null);
 
       try {
-        const res = await fetch(
-          `${getApiBaseUrl()}/api/rooms/${encodeURIComponent(roomId)}/ai-architect`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              prompt: trimmed,
-              canvasState: snapshotBeforeAi,
-            }),
-          }
-        );
+        const useServerEndpoint =
+          transportMode === 'websocket' && byokGeminiKey.trim().length === 0;
 
-        if (!res.ok) {
-          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errPayload.error ?? `Server returned HTTP ${res.status}`);
+        if (useServerEndpoint) {
+          try {
+            const res = await fetch(
+              `${getApiBaseUrl()}/api/rooms/${encodeURIComponent(roomId)}/ai-architect`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  prompt: trimmed,
+                  canvasState: snapshotBeforeAi,
+                }),
+              }
+            );
+
+            if (res.ok) {
+              const data = (await res.json()) as {
+                actor: string;
+                source: 'gemini' | 'deterministic-fallback';
+                summary: string;
+                preSeqId: number;
+                postSeqId: number;
+                operations: {
+                  add_nodes: unknown[];
+                  add_edges: unknown[];
+                };
+              };
+              setLastResult({
+                actor: data.actor,
+                source: data.source,
+                summary: data.summary,
+                preSeqId: data.preSeqId,
+                postSeqId: data.postSeqId,
+                addedNodes: data.operations.add_nodes.length,
+                addedEdges: data.operations.add_edges.length,
+              });
+              setUndoSnapshot(snapshotBeforeAi);
+              setPrompt('');
+              setOpen(false);
+              return;
+            }
+          } catch {
+            // Fall through seamlessly to browser-side Serverless Local-Mesh synthesis
+          }
         }
 
-        const data = (await res.json()) as AiArchitectApiResponse;
-        setLastResult(data);
+        const plan = await generateBrowserArchitecturePlan({
+          prompt: trimmed,
+          canvasState: snapshotBeforeAi,
+          geminiApiKey: byokGeminiKey.trim() || undefined,
+        });
+
+        const exec = await onApplyBrowserPlan(plan);
+        setLastResult({
+          actor: 'AI-Architect',
+          source: plan.source,
+          summary: plan.summary,
+          preSeqId: exec.preSeqId,
+          postSeqId: exec.postSeqId,
+          addedNodes: plan.add_nodes.length,
+          addedEdges: plan.add_edges.length,
+        });
         setUndoSnapshot(snapshotBeforeAi);
         setPrompt('');
         setOpen(false);
       } catch (err) {
         setErrorMsg(
-          err instanceof Error
-            ? `${err.message} (Ensure /server is running on port 4000)`
-            : 'Failed to reach AI-Architect endpoint'
+          err instanceof Error ? err.message : 'Failed executing AI-Architect plan'
         );
       } finally {
         setSubmitting(false);
       }
     },
-    [getCurrentSnapshot, roomId, submitting]
+    [byokGeminiKey, getCurrentSnapshot, onApplyBrowserPlan, roomId, submitting, transportMode]
   );
 
   const handleFormSubmit = useCallback(
@@ -195,7 +246,6 @@ export default function AiArchitect({
 
   return (
     <>
-      {/* Top-Bar Trigger Button + Quick Undo Pill */}
       <div className="flex items-center gap-1.5">
         <button
           type="button"
@@ -208,7 +258,7 @@ export default function AiArchitect({
           title="Open AI System Architect Copilot (Cmd+K / Ctrl+K)"
         >
           <Bot className="h-3.5 w-3.5 text-fuchsia-300" />
-          <span>{compact ? 'AI Architect' : 'AI Architect'}</span>
+          <span>{compact ? 'AI' : 'AI Architect'}</span>
           <kbd className="hidden sm:inline-flex items-center gap-0.5 rounded border border-fuchsia-400/35 bg-slate-950/80 px-1.5 py-0.2 font-mono text-[10px] text-fuchsia-200">
             <Command className="h-2.5 w-2.5" />K
           </kbd>
@@ -231,15 +281,14 @@ export default function AiArchitect({
         )}
       </div>
 
-      {/* Subtle Post-Generation Architect Summary Banner */}
       {lastResult && !open && (
         <div className="fixed bottom-16 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-2xl border border-fuchsia-500/40 bg-slate-950/92 px-3.5 py-2 text-xs text-slate-200 shadow-[0_0_28px_rgba(192,132,252,0.22)] backdrop-blur-xl max-w-xl">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-fuchsia-300" />
           <div className="min-w-0">
             <div className="flex items-center gap-2 font-semibold text-fuchsia-200">
-              <span>AI-Architect</span>
+              <span>{lastResult.actor}</span>
               <span className="rounded bg-fuchsia-500/20 px-1.5 py-0.2 font-mono text-[10px] text-fuchsia-300">
-                +{lastResult.operations.add_nodes.length}N · +{lastResult.operations.add_edges.length}E · seq #{lastResult.preSeqId + 1}..#{lastResult.postSeqId}
+                +{lastResult.addedNodes}N · +{lastResult.addedEdges}E · seq #{lastResult.preSeqId + 1}..#{lastResult.postSeqId}
               </span>
             </div>
             <p className="truncate text-[11px] text-slate-400">{lastResult.summary}</p>
@@ -268,7 +317,6 @@ export default function AiArchitect({
         </div>
       )}
 
-      {/* Floating Cmd+K Command Palette (translucent top placement so live canvas assembly stays visible!) */}
       {open && (
         <div
           className={`fixed inset-0 z-50 flex items-start justify-center pt-16 px-4 transition ${
@@ -282,7 +330,6 @@ export default function AiArchitect({
             onClick={(e) => e.stopPropagation()}
             className="pointer-events-auto w-full max-w-2xl overflow-hidden rounded-2xl border border-fuchsia-500/40 bg-slate-950/95 shadow-[0_24px_70px_rgba(0,0,0,0.85),0_0_40px_rgba(192,132,252,0.18)] backdrop-blur-xl"
           >
-            {/* Command Input Row */}
             <form
               onSubmit={handleFormSubmit}
               className="flex items-center gap-2.5 border-b border-slate-800/90 px-4 py-3"
@@ -304,6 +351,23 @@ export default function AiArchitect({
               />
 
               <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setShowKeyInput((prev) => !prev)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
+                  byokGeminiKey.trim().length > 0
+                    ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-fuchsia-400/40'
+                }`}
+                title="Optional BYOK Gemini API Key (held strictly in browser memory)"
+              >
+                <Key className="h-3 w-3" />
+                <span className="hidden sm:inline">
+                  {byokGeminiKey.trim().length > 0 ? 'Gemini BYOK' : 'BYOK Key'}
+                </span>
+              </button>
+
+              <button
                 type="submit"
                 disabled={submitting || prompt.trim().length === 0}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-fuchsia-400/50 bg-fuchsia-500/20 px-3 py-1.5 text-xs font-semibold text-fuchsia-100 transition hover:bg-fuchsia-500/30 disabled:opacity-40"
@@ -323,7 +387,30 @@ export default function AiArchitect({
               </button>
             </form>
 
-            {/* Live Streaming Banner while AI-Architect mutates server Y.Doc node-by-node */}
+            {showKeyInput && !submitting && (
+              <div className="flex items-center gap-2 border-b border-slate-800/80 bg-slate-900/60 px-4 py-2">
+                <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                  GEMINI_API_KEY:
+                </span>
+                <input
+                  type="password"
+                  value={byokGeminiKey}
+                  onChange={(e) => setByokGeminiKey(e.target.value)}
+                  placeholder="Optional AIza... key (kept in RAM only; deterministic blueprints work without a key)"
+                  className="flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-fuchsia-400"
+                />
+                {byokGeminiKey && (
+                  <button
+                    type="button"
+                    onClick={() => setByokGeminiKey('')}
+                    className="text-[11px] text-slate-400 hover:text-rose-300"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
+
             {submitting ? (
               <div className="flex items-center justify-between gap-3 bg-fuchsia-950/30 px-4 py-3 text-xs text-fuchsia-200">
                 <div className="flex items-center gap-2">
@@ -346,11 +433,12 @@ export default function AiArchitect({
                 <div className="mb-2 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-1">
                   <span>One-Click Architecture Blueprints</span>
                   <span className="font-mono text-slate-500">
-                    Actor: AI-Architect · Full Time-Travel Support
+                    {transportMode === 'local-mesh'
+                      ? 'Serverless Local-Mesh · Instant CRDT Assembly'
+                      : 'Server Y.Doc Actor · Full Time-Travel Support'}
                   </span>
                 </div>
 
-                {/* 4 One-Click Architecture Presets */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {AI_ARCHITECT_PRESETS.map((preset) => {
                     const PresetIcon = preset.Icon;
